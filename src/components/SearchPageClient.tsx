@@ -17,7 +17,9 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import React, {
   startTransition,
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -26,6 +28,7 @@ import { createPortal } from 'react-dom';
 
 import { isAnimeCategoryText } from '@/lib/anime-keyword-expr';
 import { getAuthInfoFromBrowserCookie } from '@/lib/auth';
+import { loadTraditionalToSimplifiedConverter } from '@/lib/danmaku/traditional-to-simplified';
 import {
   addSearchHistory,
   clearSearchHistory,
@@ -33,12 +36,12 @@ import {
   getSearchHistory,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
-import { SearchResult } from '@/lib/types';
 import {
   appendSpecialSourceParam,
   isSpecialSourceContext,
   SPECIAL_SOURCE_PATH,
 } from '@/lib/special-source.client';
+import { SearchResult } from '@/lib/types';
 import { processImageUrl } from '@/lib/utils';
 
 import AcgSearch from '@/components/AcgSearch';
@@ -54,7 +57,6 @@ import SearchResultFilter, {
 import SearchSuggestions from '@/components/SearchSuggestions';
 import VideoCard, { VideoCardHandle } from '@/components/VideoCard';
 import VirtualScrollableGrid from '@/components/VirtualScrollableGrid';
-import { loadTraditionalToSimplifiedConverter } from '@/lib/danmaku/traditional-to-simplified';
 
 const PANSOU_CLOUD_TYPE_OPTIONS = Object.entries(CLOUD_TYPE_NAMES).map(
   ([value, label]) => ({ value, label })
@@ -66,6 +68,44 @@ type SearchCachePayload = {
   query: string;
   updatedAt: number;
 };
+
+// 观影前保存的搜索页浏览快照，返回后恢复到上一步操作位置
+const SEARCH_SCROLL_STATE_KEY = 'search_scroll_state';
+
+interface SearchScrollSnapshot {
+  path: string;
+  query: string;
+  type: 'video' | 'pansou' | 'acg';
+  scrollTop: number;
+}
+
+const normalizeSearchType = (
+  type: string | null
+): SearchScrollSnapshot['type'] =>
+  type === 'pansou' || type === 'acg' ? type : 'video';
+
+// 实际滚动容器可能是 window、body 或 documentElement，统一兼容
+const getSearchPageScrollTop = () => {
+  if (typeof window === 'undefined') return 0;
+  return (
+    window.scrollY ||
+    window.pageYOffset ||
+    document.documentElement.scrollTop ||
+    document.body.scrollTop ||
+    0
+  );
+};
+
+const scrollSearchPageTo = (top: number) => {
+  if (typeof window === 'undefined') return;
+  window.scrollTo(0, top);
+  document.body.scrollTop = top;
+  document.documentElement.scrollTop = top;
+};
+
+// 恢复动作需要在绘制前完成，避免闪现顶部；SSR 下退化为 useEffect
+const useIsomorphicLayoutEffect =
+  typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 export function SearchPageClient({ searchBase = '/search' }: { searchBase?: string }) {
   // 特殊源入口（/under）只提供影视搜索，不挂网盘/磁力 tab
@@ -147,6 +187,71 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
   const advancedButtonRefs = useRef<HTMLButtonElement[]>([]);
   const advancedDropdownRefs = useRef<HTMLDivElement[]>([]);
 
+  // 从播放页返回时待恢复的滚动位置
+  const pendingScrollRestoreRef = useRef<number | null>(null);
+
+  // 读取并消费快照：只在同路径、同关键词、同 tab 的返回场景恢复一次
+  useIsomorphicLayoutEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = sessionStorage.getItem(SEARCH_SCROLL_STATE_KEY);
+      sessionStorage.removeItem(SEARCH_SCROLL_STATE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as SearchScrollSnapshot;
+      const params = new URLSearchParams(window.location.search);
+      const query = (params.get('q') || '').trim();
+      if (
+        parsed?.path === window.location.pathname &&
+        parsed.query === query &&
+        parsed.type === normalizeSearchType(params.get('type')) &&
+        parsed.scrollTop > 0
+      ) {
+        pendingScrollRestoreRef.current = parsed.scrollTop;
+      }
+    } catch {
+      // 快照损坏时忽略
+    }
+  }, []);
+
+  // 恢复前用户主动滚动，说明已自行定位，放弃这次恢复
+  useEffect(() => {
+    if (pendingScrollRestoreRef.current == null) return;
+    const cancel = () => {
+      pendingScrollRestoreRef.current = null;
+    };
+    window.addEventListener('wheel', cancel, { passive: true, once: true });
+    window.addEventListener('touchmove', cancel, { passive: true, once: true });
+    return () => {
+      window.removeEventListener('wheel', cancel);
+      window.removeEventListener('touchmove', cancel);
+    };
+  }, []);
+
+  // 等结果真正渲染后再恢复：缓存命中即时恢复，重新搜索则等拉取完成
+  useIsomorphicLayoutEffect(() => {
+    const target = pendingScrollRestoreRef.current;
+    if (target == null) return;
+    if (activeTab !== 'video' || !showResults || searchResults.length === 0)
+      return;
+    if (!isFromCache && isLoading) return;
+
+    pendingScrollRestoreRef.current = null;
+    let frames = 0;
+    let rafId = 0;
+    const apply = () => {
+      scrollSearchPageTo(target);
+      // 虚拟列表首帧用的是估算行高，测量后高度会变，前几帧持续校正；
+      // 高度不够导致被夹住时再多试几帧
+      const notReached = Math.abs(getSearchPageScrollTop() - target) > 2;
+      if ((notReached || frames < 3) && frames < 10) {
+        frames += 1;
+        rafId = requestAnimationFrame(apply);
+      }
+    };
+    apply();
+    return () => cancelAnimationFrame(rafId);
+  }, [activeTab, showResults, searchResults.length, isFromCache, isLoading]);
+
   // 生成缓存键
   const getCacheKey = (query: string) => {
     const suffixParts = [
@@ -204,6 +309,32 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     if (snapshot.length > 20) {
       setCachedResults(query, snapshot, 'partial');
     }
+  };
+
+  // 跳转播放页前保存当前浏览位置，返回时按查询条件恢复
+  const saveSearchScrollSnapshot = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const snapshot: SearchScrollSnapshot = {
+        path: window.location.pathname,
+        query: (params.get('q') || '').trim(),
+        type: normalizeSearchType(params.get('type')),
+        scrollTop: getSearchPageScrollTop(),
+      };
+      sessionStorage.setItem(
+        SEARCH_SCROLL_STATE_KEY,
+        JSON.stringify(snapshot)
+      );
+    } catch {
+      // 忽略 sessionStorage 写入失败（如超出配额）
+    }
+  }, []);
+
+  // 跳转前同时保存结果快照与滚动位置
+  const handleBeforeNavigate = () => {
+    savePartialCacheForPlayback();
+    saveSearchScrollSnapshot();
   };
 
   // 清除指定查询的缓存
@@ -954,7 +1085,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
         key={item.key}
         type='button'
         onClick={() => {
-          savePartialCacheForPlayback();
+          handleBeforeNavigate();
           router.push(itemUrl);
         }}
         className='group w-full rounded-2xl border border-gray-200/80 bg-white/90 p-3 text-left shadow-sm transition-all hover:border-green-300 hover:shadow-md dark:border-gray-700 dark:bg-gray-900/70 dark:hover:border-green-700'
@@ -2351,9 +2482,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                                   <VideoCard
                                     ref={getGroupRef(mapKey)}
                                     from='search'
-                                    onBeforeNavigate={
-                                      savePartialCacheForPlayback
-                                    }
+                                    onBeforeNavigate={handleBeforeNavigate}
                                     isAggregate={true}
                                     title={title}
                                     poster={poster}
@@ -2415,9 +2544,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                                 >
                                   <VideoCard
                                     id={item.id}
-                                    onBeforeNavigate={
-                                      savePartialCacheForPlayback
-                                    }
+                                    onBeforeNavigate={handleBeforeNavigate}
                                     title={item.title}
                                     poster={item.poster}
                                     episodes={item.episodes.length}
